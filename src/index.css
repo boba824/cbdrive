@@ -1,0 +1,47 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Custom scrollbar for dark mode */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* Prominent horizontal scrollbar under 5-item folder shelves */
+.comic-shelf-scroll {
+  scrollbar-width: auto;
+  scrollbar-color: #4f46e5 #0f172a;
+}
+
+.comic-shelf-scroll::-webkit-scrollbar {
+  height: 10px;
+}
+
+.comic-shelf-scroll::-webkit-scrollbar-track {
+  background: #090d16;
+  border-radius: 9999px;
+  border: 1px solid #1e293b;
+}
+
+.comic-shelf-scroll::-webkit-scrollbar-thumb {
+  background: linear-gradient(90deg, #475569, #6366f1);
+  border-radius: 9999px;
+}
+
+.comic-shelf-scroll::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(90deg, #6366f1, #38bdf8);
+}
