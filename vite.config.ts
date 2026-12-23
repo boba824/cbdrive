@@ -1,6 +1,8 @@
 import { defineConfig, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { Readable } from 'node:stream';
+import tailwindcss from 'tailwindcss';
+import autoprefixer from 'autoprefixer';
+import { Readable, pipeline } from 'node:stream';
 
 /**
  * Built-in local proxy middleware for Google Drive public shared folders & files.
@@ -132,7 +134,11 @@ function googleDriveLocalProxyPlugin(): Plugin {
           }
 
           if (upstream.body) {
-            Readable.fromWeb(upstream.body as any).pipe(res);
+            pipeline(Readable.fromWeb(upstream.body as any), res, () => {
+              if (!res.writableEnded) {
+                res.destroy();
+              }
+            });
           } else {
             const buf = Buffer.from(await upstream.arrayBuffer());
             res.end(buf);
@@ -160,7 +166,23 @@ function googleDriveLocalProxyPlugin(): Plugin {
 }
 
 export default defineConfig({
+  base: './',
   plugins: [react(), googleDriveLocalProxyPlugin()],
+  css: {
+    postcss: {
+      plugins: [
+        tailwindcss({
+          darkMode: 'class',
+          content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+          theme: {
+            extend: {},
+          },
+          plugins: [],
+        }),
+        autoprefixer(),
+      ],
+    },
+  },
   optimizeDeps: {
     exclude: ['node-unrar-js'],
   },

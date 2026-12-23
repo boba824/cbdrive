@@ -131,25 +131,28 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
       onClick={onClose}
     >
       <div
-        className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-2xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
+        className="bg-white dark:bg-[#161925] border border-slate-300 dark:border-white/[0.14] rounded-2xl max-w-2xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-900/95">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-white/10 bg-slate-50/90 dark:bg-[#121520]">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="p-2 rounded-xl bg-sky-500/15 text-sky-400 shrink-0">
+            <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-sky-400 shrink-0">
               <FileJson className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-bold text-white truncate">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
                 Metaadatok Szerkesztése
               </h2>
-              <p className="text-xs text-slate-400 truncate">
-                Fájl: <code className="text-sky-300">{target.filename}</code>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
+                Fájl:{' '}
+                <code className="text-indigo-600 dark:text-sky-300 font-medium">
+                  {target.filename}
+                </code>
               </p>
             </div>
           </div>
@@ -157,30 +160,30 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/10 transition"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Source Priority Indicator */}
-        <div className="px-6 py-2.5 bg-slate-950/70 border-b border-slate-800/80 flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="text-slate-400">Felismert források:</span>
+        <div className="px-6 py-2.5 bg-slate-100/80 dark:bg-[#0e1018] border-b border-slate-200 dark:border-white/10 flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="text-slate-500 dark:text-zinc-400">Felismert források:</span>
           {target.embeddedXmlMeta ? (
-            <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+            <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 font-medium">
               Belső ComicInfo.xml ✓
             </span>
           ) : (
-            <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-500">
+            <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-600 dark:bg-white/10 dark:text-zinc-400">
               Nincs belső ComicInfo.xml
             </span>
           )}
           {target.folderMasterMeta ? (
-            <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+            <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-semibold">
               Külső metadata.json (MASTER) ✓
             </span>
           ) : (
-            <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-400">
+            <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-600 dark:bg-white/10 dark:text-zinc-400">
               Új metadata.json bejegyzés
             </span>
           )}
@@ -196,14 +199,14 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
             <div
               className={`p-3 rounded-xl border flex items-center gap-2.5 text-xs ${
                 statusMsg.type === 'ok'
-                  ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200'
-                  : 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-500/40 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-500/40 text-rose-800 dark:text-rose-200'
               }`}
             >
               {statusMsg.type === 'ok' ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               ) : (
-                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
               )}
               <span>{statusMsg.text}</span>
             </div>
@@ -211,7 +214,7 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Epizód / Képregény Címe (Title)
               </label>
               <input
@@ -219,12 +222,12 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="pl. A Baglyok Bírósága"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                className="app-input w-full px-3.5 py-2 rounded-xl"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Sorozat (Series)
               </label>
               <input
@@ -232,13 +235,13 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 value={series}
                 onChange={(e) => setSeries(e.target.value)}
                 placeholder="pl. Batman"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                className="app-input w-full px-3.5 py-2 rounded-xl"
               />
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                   Lapszám (#)
                 </label>
                 <input
@@ -246,12 +249,12 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                   value={number}
                   onChange={(e) => setNumber(e.target.value)}
                   placeholder="pl. 1"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                  className="app-input w-full px-3.5 py-2 rounded-xl"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                   Kiadás éve
                 </label>
                 <input
@@ -259,13 +262,13 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                   value={year}
                   onChange={(e) => setYear(e.target.value)}
                   placeholder="pl. 1989"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                  className="app-input w-full px-3.5 py-2 rounded-xl"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Író (Writer)
               </label>
               <input
@@ -273,12 +276,12 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 value={writer}
                 onChange={(e) => setWriter(e.target.value)}
                 placeholder="pl. Scott Snyder"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                className="app-input w-full px-3.5 py-2 rounded-xl"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Rajzoló (Penciller)
               </label>
               <input
@@ -286,12 +289,12 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 value={penciller}
                 onChange={(e) => setPenciller(e.target.value)}
                 placeholder="pl. Greg Capullo"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                className="app-input w-full px-3.5 py-2 rounded-xl"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Kiadó (Publisher)
               </label>
               <input
@@ -299,13 +302,13 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 value={publisher}
                 onChange={(e) => setPublisher(e.target.value)}
                 placeholder="pl. DC Comics / Kingpin"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                className="app-input w-full px-3.5 py-2 rounded-xl"
               />
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                   Műfaj (Genre)
                 </label>
                 <input
@@ -313,12 +316,12 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                   value={genre}
                   onChange={(e) => setGenre(e.target.value)}
                   placeholder="pl. Szuperhős"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                  className="app-input w-full px-3.5 py-2 rounded-xl"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                   Nyelv (ISO)
                 </label>
                 <input
@@ -326,19 +329,19 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                   value={language}
                   onChange={(e) => setLanguage(e.target.value)}
                   placeholder="pl. hu"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                  className="app-input w-full px-3.5 py-2 rounded-xl"
                 />
               </div>
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Olvasási irány / Manga mód
               </label>
               <select
                 value={manga}
                 onChange={(e) => setManga(e.target.value as 'no' | 'yes' | 'rtl')}
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-sky-500"
+                className="app-input w-full px-3.5 py-2 rounded-xl"
               >
                 <option value="no">Hagyományos nyugati képregény (Balról jobbra)</option>
                 <option value="rtl">Manga — Jobbról balra (Automatikus RTL mód)</option>
@@ -346,7 +349,7 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
                 Tartalomleírás / Fülszöveg (Summary)
               </label>
               <textarea
@@ -354,7 +357,7 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 value={summary}
                 onChange={(e) => setSummary(e.target.value)}
                 placeholder="Rövid ismertető a történetről..."
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 resize-y"
+                className="app-input w-full px-3.5 py-2 rounded-xl resize-y"
               />
             </div>
           </div>
@@ -376,7 +379,7 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
                 if (xml.manga) setManga(xml.manga);
                 if (xml.summary) setSummary(xml.summary);
               }}
-              className="inline-flex items-center gap-1.5 text-xs text-indigo-400 hover:underline"
+              className="inline-flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
             >
               <Sparkles className="w-3.5 h-3.5" />
               Mezők visszaállítása a belső ComicInfo.xml alapján
@@ -385,14 +388,14 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
         </form>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-6 py-4 border-t border-slate-800 bg-slate-900/95">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-6 py-4 border-t border-slate-200 dark:border-white/10 bg-slate-50/90 dark:bg-[#121520]">
           <button
             type="button"
             onClick={() => onDownloadMetadataJson(target, buildMetadataObject())}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 dark:bg-white/10 dark:hover:bg-white/15 dark:text-zinc-200 dark:border-white/10 text-xs font-medium transition shadow-sm"
             title="A mappa teljes, frissített metadata.json fájljának letöltése"
           >
-            <Download className="w-3.5 h-3.5 text-sky-400" />
+            <Download className="w-3.5 h-3.5 text-indigo-600 dark:text-sky-400" />
             <span>metadata.json letöltése</span>
           </button>
 

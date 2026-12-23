@@ -59,7 +59,7 @@ export const HorizontalComicShelf: React.FC<HorizontalComicShelfProps> = ({
                 type="button"
                 onClick={() => scrollByViewport('left')}
                 disabled={!canScrollLeft}
-                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 disabled:opacity-30 disabled:pointer-events-none transition"
+                className="p-1.5 rounded-lg app-subcard hover:bg-slate-200 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-100 disabled:opacity-30 disabled:pointer-events-none transition"
                 title="Előző 5 elem"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -68,7 +68,7 @@ export const HorizontalComicShelf: React.FC<HorizontalComicShelfProps> = ({
                 type="button"
                 onClick={() => scrollByViewport('right')}
                 disabled={!canScrollRight}
-                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 disabled:opacity-30 disabled:pointer-events-none transition"
+                className="p-1.5 rounded-lg app-subcard hover:bg-slate-200 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-100 disabled:opacity-30 disabled:pointer-events-none transition"
                 title="Következő 5 elem"
               >
                 <ChevronRight className="w-4 h-4" />

@@ -167,6 +167,32 @@ export function removeSavedDriveFolder(folderId: string): SavedDriveFolder[] {
 
 const COMIC_META_OVERRIDES_KEY = 'drivecomic_comic_meta_overrides_v1';
 const FOLDER_META_DOCS_KEY = 'drivecomic_folder_meta_docs_v1';
+const THEME_MODE_KEY = 'cbdrive_theme_mode_v1';
+
+export type ThemeMode = 'light' | 'dark';
+
+export function getStoredThemeMode(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_MODE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+      return 'light';
+    }
+  } catch {
+    // ignore
+  }
+  return 'dark';
+}
+
+export function saveStoredThemeMode(mode: ThemeMode): void {
+  try {
+    localStorage.setItem(THEME_MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
+}
 
 export function getComicMetadataOverrides(): Record<string, import('../types/comic').ComicMetadata> {
   try {

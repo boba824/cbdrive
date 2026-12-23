@@ -53,6 +53,12 @@ export interface GoogleDriveConfig {
   appId?: string;
 }
 
+export interface GoogleUserProfile {
+  name?: string;
+  email?: string;
+  picture?: string;
+}
+
 export interface DriveFileMetadata {
   id: string;
   name: string;

@@ -1,7 +1,14 @@
 import { get, set } from 'idb-keyval';
 import { extractCoverAndMetaFromPartialBuffer } from './archiveExtractor';
 import { getGoogleDriveConfig } from './storage';
-import { authenticateGoogleDrive, hasActiveToken } from './googleDrive';
+import {
+  authenticateGoogleDrive,
+  fetchDirectGoogleDriveFile,
+  getActiveAccessToken,
+  hasActiveToken,
+  isLocalApiProxyAvailable,
+  markLocalApiProxyUnavailable,
+} from './googleDrive';
 import { ComicMetadata } from '../types/comic';
 
 export interface CoverPreviewResult {
@@ -89,34 +96,17 @@ async function fetchDriveRangeBytes(
   isCompleteFile: boolean;
 } | null> {
   const rangeStr = `0-${endByte}`;
+  const expectedLength = endByte + 1;
+  const config = getGoogleDriveConfig();
 
-  try {
-    const res = await fetch(
-      `/api/gdrive-file?id=${encodeURIComponent(fileId)}&range=${rangeStr}`
-    );
-    if (res.ok) {
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('text/html')) {
-        const contentRange = res.headers.get('content-range') || '';
-        let isCompleteFile = res.status === 200;
-        const match = contentRange.match(/bytes\s+\d+-(\d+)\/(\d+)/i);
-        if (match && Number(match[1]) + 1 >= Number(match[2])) {
-          isCompleteFile = true;
-        }
-        const buffer = await res.arrayBuffer();
-        return { buffer, isCompleteFile };
-      }
-    }
-  } catch {
-    // fallback below
-  }
-
+  // 1. Optional: Active Google OAuth Token (if user signed in for private folders)
   if (hasActiveToken()) {
     try {
-      const config = getGoogleDriveConfig();
-      const token = await authenticateGoogleDrive(config);
+      const token = getActiveAccessToken() || (await authenticateGoogleDrive(config));
       const res = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}?alt=media&supportsAllDrives=true`,
         {
           headers: {
             Authorization: `Bearer ${token}`,
@@ -125,8 +115,82 @@ async function fetchDriveRangeBytes(
         }
       );
       if (res.ok) {
+        const contentRange = res.headers.get('content-range') || '';
         const buffer = await res.arrayBuffer();
-        return { buffer, isCompleteFile: res.status === 200 };
+        let isCompleteFile = res.status === 200 || buffer.byteLength < expectedLength;
+        const match = contentRange.match(/bytes\s+\d+-(\d+)\/(\d+)/i);
+        if (match && Number(match[1]) + 1 >= Number(match[2])) {
+          isCompleteFile = true;
+        }
+        return { buffer, isCompleteFile };
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  // 2. Optional: API Key (if configured)
+  if (config.apiKey?.trim()) {
+    try {
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}?alt=media&supportsAllDrives=true&key=${encodeURIComponent(config.apiKey.trim())}`,
+        {
+          headers: {
+            Range: `bytes=${rangeStr}`,
+          },
+        }
+      );
+      if (res.ok) {
+        const buffer = await res.arrayBuffer();
+        return {
+          buffer,
+          isCompleteFile: res.status === 200 || buffer.byteLength < expectedLength,
+        };
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  // 3. Zero-ClientID Direct Browser CORS HTTP 206 Range fetch from drive.usercontent.google.com
+  // Works natively on static GitHub Pages AND localhost without any proxy or credentials!
+  try {
+    const directRes = await fetchDirectGoogleDriveFile(fileId, { range: rangeStr });
+    if (directRes.ok) {
+      const contentType = directRes.headers.get('content-type') || '';
+      if (!contentType.includes('text/html')) {
+        const buffer = await directRes.arrayBuffer();
+        const isCompleteFile =
+          directRes.status === 200 || buffer.byteLength < expectedLength;
+        return { buffer, isCompleteFile };
+      }
+    }
+  } catch {
+    // fallback to local proxy if available
+  }
+
+  // 4. Local dev / Vercel proxy fallback (only attempted if `/api/gdrive-file` exists on this host)
+  if (isLocalApiProxyAvailable()) {
+    try {
+      const res = await fetch(
+        `/api/gdrive-file?id=${encodeURIComponent(fileId)}&range=${rangeStr}`
+      );
+      if (res.status === 404) {
+        markLocalApiProxyUnavailable();
+      } else if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('text/html')) {
+          const contentRange = res.headers.get('content-range') || '';
+          const buffer = await res.arrayBuffer();
+          let isCompleteFile = res.status === 200 || buffer.byteLength < expectedLength;
+          const match = contentRange.match(/bytes\s+\d+-(\d+)\/(\d+)/i);
+          if (match && Number(match[1]) + 1 >= Number(match[2])) {
+            isCompleteFile = true;
+          }
+          return { buffer, isCompleteFile };
+        }
       }
     } catch {
       // ignore

@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 export default async function handler(req, res) {
   const fileId = req.query?.id;
@@ -70,12 +71,16 @@ export default async function handler(req, res) {
     if (disposition) res.setHeader('Content-Disposition', disposition);
 
     if (upstream.body) {
-      Readable.fromWeb(upstream.body).pipe(res);
+      await pipeline(Readable.fromWeb(upstream.body), res);
     } else {
       const buf = Buffer.from(await upstream.arrayBuffer());
       res.end(buf);
     }
   } catch (err) {
-    res.status(502).send(`Upstream download error: ${err?.message || err}`);
+    if (!res.headersSent) {
+      res.status(502).send(`Upstream download error: ${err?.message || err}`);
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
   }
 }

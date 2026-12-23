@@ -74,18 +74,24 @@ function detectArchiveType(buffer: ArrayBuffer, filename: string): 'rar' | 'zip'
 export async function extractComicArchive(
   buffer: ArrayBuffer,
   filename: string,
-  onProgress?: (status: string, percent?: number) => void
+  onProgress?: (status: string, percent?: number) => void,
+  signal?: AbortSignal
 ): Promise<{
   pages: ComicPage[];
   format: 'CBR' | 'CBZ';
   embeddedMetadata?: ComicMetadata;
 }> {
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Letöltés megszakítva', 'AbortError');
+    }
+  };
+
+  throwIfAborted();
   const archiveType = detectArchiveType(buffer, filename);
   onProgress?.(
-    archiveType === 'rar'
-      ? 'CBR (RAR) archívum kicsomagolása...'
-      : 'CBZ (ZIP) archívum kicsomagolása...',
-    15
+    archiveType === 'rar' ? 'CBR kicsomagolása...' : 'CBZ kicsomagolása...',
+    96
   );
 
   const rawPages: { name: string; data: Uint8Array }[] = [];
@@ -105,6 +111,7 @@ export async function extractComicArchive(
 
     const entries = Object.entries(unzipped);
     for (let i = 0; i < entries.length; i++) {
+      throwIfAborted();
       const [name, data] = entries[i];
       if (!data || data.byteLength === 0) continue;
       if (isComicInfoXml(name)) {
@@ -139,6 +146,7 @@ export async function extractComicArchive(
     }
 
     for (const file of extracted.files) {
+      throwIfAborted();
       if (file.extraction && file.extraction.byteLength > 0) {
         if (isComicInfoXml(file.fileHeader.name)) {
           const xmlText = new TextDecoder('utf-8').decode(file.extraction);
@@ -159,7 +167,8 @@ export async function extractComicArchive(
     );
   }
 
-  onProgress?.('Oldalak rendezése és előkészítése...', 75);
+  throwIfAborted();
+  onProgress?.('Oldalak előkészítése...', 98);
 
   rawPages.sort((a, b) => naturalCollator.compare(a.name, b.name));
 

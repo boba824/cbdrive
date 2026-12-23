@@ -15,6 +15,7 @@ import {
   FolderOpen,
   Folder,
   ChevronRight,
+  ChevronDown,
   Search,
   Layers,
   X,
@@ -23,6 +24,8 @@ import {
   FileJson,
   Download,
   Pencil,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import {
   ComicItem,
@@ -33,6 +36,7 @@ import {
   FitMode,
   FolderMetadataDocument,
   GoogleDriveConfig,
+  GoogleUserProfile,
   ReadingMode,
   SavedDriveFolder,
 } from './types/comic';
@@ -46,6 +50,7 @@ import {
   getLibraryItems,
   getReaderPreferences,
   getSavedDriveFolders,
+  getStoredThemeMode,
   removeLibraryItem,
   removeSavedDriveFolder,
   saveCachedFolderMetadataDoc,
@@ -54,22 +59,28 @@ import {
   saveDriveFolder,
   saveGoogleDriveConfig,
   saveReaderPreferences,
+  saveStoredThemeMode,
+  ThemeMode,
   updateReadingProgress,
 } from './utils/storage';
 import {
+  authenticateGoogleDrive,
+  consumeOAuthRedirectCallback,
   crawlSharedDriveFolderRecursive,
   DeepScannedDriveComic,
   detectDriveLinkType,
   downloadDriveFileBinary,
   downloadSharedDriveLink,
   getDriveFileMetadata,
+  getGoogleUserProfile,
   hasActiveToken,
+  isAbortError,
   listDriveComics,
   listSharedDriveFolder,
-  openGoogleDrivePicker,
   parseDriveOpenWithParams,
   saveMetadataJsonToGoogleDrive,
   signOutGoogleDrive,
+  startGoogleOAuthRedirect,
 } from './utils/googleDrive';
 import {
   extractEntriesFromFileList,
@@ -88,8 +99,9 @@ import {
 import { generateDemoCbzArchive } from './utils/demoComic';
 import { getMemoryCachedEmbeddedMeta, setCachedCoverThumbnail } from './utils/coverLoader';
 import { DriveConfigModal } from './components/DriveConfigModal';
+import { DriveFolderPickerModal } from './components/DriveFolderPickerModal';
 import { ComicReader } from './components/ComicReader';
-import { ComicCoverCard } from './components/ComicCoverCard';
+import { ComicCoverCard, CoverDownloadOverlay } from './components/ComicCoverCard';
 import { HorizontalComicShelf } from './components/HorizontalComicShelf';
 import {
   EditingComicTarget,
@@ -99,6 +111,12 @@ import {
 interface BreadcrumbItem {
   id: string;
   name: string;
+}
+
+interface CardDownloadState {
+  cardKey: string;
+  status: string;
+  percent?: number;
 }
 
 function triggerJsonDownload(filename: string, content: string) {
@@ -117,14 +135,26 @@ export function App() {
   const [library, setLibrary] = useState<ComicItem[]>([]);
   const [driveConfig, setDriveConfig] = useState<GoogleDriveConfig>(getGoogleDriveConfig);
   const [isConfigOpen, setIsConfigOpen] = useState(false);
+  const [isDriveFolderPickerOpen, setIsDriveFolderPickerOpen] = useState(false);
   const [isGoogleSignedIn, setIsGoogleSignedIn] = useState<boolean>(hasActiveToken);
+  const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(getGoogleUserProfile);
 
   // Active reader state
   const [activeComic, setActiveComic] = useState<ComicItem | null>(null);
   const [activePages, setActivePages] = useState<ComicPage[]>([]);
 
-  // Reader preferences
+  // Reader preferences & UI Theme (Light / Dark mode)
   const [prefs, setPrefs] = useState(getReaderPreferences);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(getStoredThemeMode);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', themeMode === 'dark');
+    saveStoredThemeMode(themeMode);
+  }, [themeMode]);
+
+  const toggleThemeMode = useCallback(() => {
+    setThemeMode((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   // Metadata overrides & Editor modal state
   const [comicMetaOverrides, setComicMetaOverrides] = useState<Record<string, ComicMetadata>>(
@@ -132,11 +162,20 @@ export function App() {
   );
   const [editingTarget, setEditingTarget] = useState<EditingComicTarget | null>(null);
 
-  // Loading & Error feedback
+  // Global (non-card) Loading & Error feedback
   const [loadingStatus, setLoadingStatus] = useState<string | null>(null);
   const [loadingPercent, setLoadingPercent] = useState<number | undefined>(undefined);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Collapsible top panels (collapsed by default to keep focus on comics)
+  const [isLocalPanelOpen, setIsLocalPanelOpen] = useState(false);
+  const [isDrivePanelOpen, setIsDrivePanelOpen] = useState(false);
+
+  // Per-card single-comic download state & cancellation controller
+  const [cardDownload, setCardDownload] = useState<CardDownloadState | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+  const activeDownloadLockRef = useRef<boolean>(false);
 
   // Zero-config Method 1: Shared Google Drive Folder OR File Link
   const [shareLinkInput, setShareLinkInput] = useState('');
@@ -174,6 +213,54 @@ export function App() {
     pagesToClean.forEach((p) => URL.revokeObjectURL(p.url));
   }, []);
 
+  const beginCardDownload = useCallback(
+    (
+      cardKey: string,
+      initialStatus = 'Kapcsolódás...'
+    ): { controller: AbortController; signal: AbortSignal } | null => {
+      if (activeDownloadLockRef.current) {
+        return null;
+      }
+      const controller = new AbortController();
+      downloadAbortRef.current = controller;
+      activeDownloadLockRef.current = true;
+      setErrorMessage(null);
+      setCardDownload({
+        cardKey,
+        status: initialStatus,
+        percent: 0,
+      });
+      return { controller, signal: controller.signal };
+    },
+    []
+  );
+
+  const updateCardDownloadProgress = useCallback(
+    (cardKey: string, status: string, percent?: number) => {
+      setCardDownload((prev) =>
+        prev && prev.cardKey === cardKey ? { ...prev, status, percent } : prev
+      );
+    },
+    []
+  );
+
+  const finishCardDownload = useCallback((controller: AbortController) => {
+    if (downloadAbortRef.current === controller) {
+      downloadAbortRef.current = null;
+      activeDownloadLockRef.current = false;
+      setCardDownload(null);
+    }
+  }, []);
+
+  const handleCancelCardDownload = useCallback(() => {
+    if (downloadAbortRef.current) {
+      downloadAbortRef.current.abort();
+      downloadAbortRef.current = null;
+    }
+    activeDownloadLockRef.current = false;
+    setCardDownload(null);
+  }, []);
+
   /**
    * Resolves the effective FolderMetadataDocument for a Drive folder, combining Drive's `metadata.json`
    * with any local edits made in the browser.
@@ -199,6 +286,7 @@ export function App() {
 
   /**
    * Opens a comic from an ArrayBuffer, merging ComicInfo.xml + external master metadata.json + local overrides!
+   * When `cardContext` is supplied, all progress renders directly on that comic card instead of the top banner.
    */
   const openComicFromBuffer = useCallback(
     async (
@@ -211,24 +299,54 @@ export function App() {
         parentFolderId?: string;
         externalMasterMeta?: ComicMetadata;
         initialPage?: number;
+        cardContext?: {
+          cardKey: string;
+          signal: AbortSignal;
+        };
       }
     ) => {
+      const cardCtx = options.cardContext;
+      const signal = cardCtx?.signal;
+
+      const reportProgress = (status: string, percent?: number) => {
+        if (signal?.aborted) return;
+        if (cardCtx) {
+          updateCardDownloadProgress(cardCtx.cardKey, status, percent);
+        } else {
+          setLoadingStatus(status);
+          setLoadingPercent(percent);
+        }
+      };
+
+      let extractedPages: ComicPage[] | null = null;
+
       try {
+        if (signal?.aborted) return;
         setErrorMessage(null);
-        setLoadingStatus('Archívum és metaadatok elemzése...');
-        setLoadingPercent(10);
+        reportProgress('Kicsomagolás...', cardCtx ? 95 : 10);
 
         const { pages, format, embeddedMetadata } = await extractComicArchive(
           buffer,
           filename,
           (status, percent) => {
-            setLoadingStatus(status);
-            setLoadingPercent(percent);
-          }
+            reportProgress(status, percent);
+          },
+          signal
         );
+        extractedPages = pages;
 
-        setLoadingStatus('Borítókép generálása...');
+        if (signal?.aborted) {
+          cleanupActivePages(pages);
+          return;
+        }
+
+        reportProgress('Borítókép készítése...', 99);
         const coverDataUrl = await createCoverThumbnail(pages[0].blob);
+
+        if (signal?.aborted) {
+          cleanupActivePages(pages);
+          return;
+        }
 
         const existingItems = await getLibraryItems();
         const existing = existingItems.find((item) => item.id === options.id);
@@ -265,6 +383,11 @@ export function App() {
           metadata: mergedMeta,
         };
 
+        if (signal?.aborted) {
+          cleanupActivePages(pages);
+          return;
+        }
+
         const updatedLibrary = await saveComicItem(comicItem);
         setLibrary(updatedLibrary);
         if (coverDataUrl || embeddedMetadata) {
@@ -273,70 +396,133 @@ export function App() {
 
         await cacheComicBinary(comicItem.id, buffer);
 
+        if (signal?.aborted) {
+          cleanupActivePages(pages);
+          return;
+        }
+
         setActivePages((prev) => {
           cleanupActivePages(prev);
           return pages;
         });
+        extractedPages = null;
         setActiveComic(comicItem);
       } catch (err: any) {
+        if (extractedPages) {
+          cleanupActivePages(extractedPages);
+        }
+        if (signal?.aborted || isAbortError(err)) {
+          return;
+        }
         setErrorMessage(err?.message || 'Hiba történt a képregény kicsomagolása közben.');
       } finally {
-        setLoadingStatus(null);
-        setLoadingPercent(undefined);
+        if (!cardCtx) {
+          setLoadingStatus(null);
+          setLoadingPercent(undefined);
+        }
       }
     },
-    [cleanupActivePages]
+    [cleanupActivePages, updateCardDownloadProgress]
   );
 
   /**
-   * Opens a single shared Google Drive file (by URL or fileId), passing along folder master metadata if available
+   * Opens a single shared Google Drive file (by URL or fileId), passing along folder master metadata if available.
+   * When triggered from a comic cover card (`cardKey`), progress and cancellation happen right on that card!
    */
   const handleOpenSharedFile = useCallback(
     async (
       urlOrFileId: string,
       knownFilename?: string,
-      folderContext?: { folderId?: string; externalMasterMeta?: ComicMetadata }
+      folderContext?: {
+        folderId?: string;
+        externalMasterMeta?: ComicMetadata;
+        initialPage?: number;
+      },
+      cardKey?: string,
+      existingTask?: { controller: AbortController; signal: AbortSignal }
     ) => {
+      if (!existingTask && activeDownloadLockRef.current) {
+        return;
+      }
+
+      const task =
+        existingTask || (cardKey ? beginCardDownload(cardKey, 'Kapcsolódás...') : null);
+      if (cardKey && !task) {
+        return;
+      }
+
+      const signal = task?.signal;
+      const reportProgress = (status: string, percent?: number) => {
+        if (signal?.aborted) return;
+        if (cardKey) {
+          updateCardDownloadProgress(cardKey, status, percent);
+        } else {
+          setLoadingStatus(status);
+          setLoadingPercent(percent);
+        }
+      };
+
       try {
         setErrorMessage(null);
 
+        const parsed = detectDriveLinkType(urlOrFileId);
+        const candidateId = parsed ? parsed.id : urlOrFileId;
+
+        // Fast path: if already downloaded & cached in IndexedDB, unpack directly without re-downloading!
+        if (candidateId && knownFilename) {
+          const cachedBuf = await getCachedComicBinary(`drive-${candidateId}`);
+          if (signal?.aborted) return;
+          if (cachedBuf) {
+            await openComicFromBuffer(cachedBuf, knownFilename, {
+              id: `drive-${candidateId}`,
+              source: 'drive',
+              driveFileId: candidateId,
+              parentFolderId: folderContext?.folderId,
+              externalMasterMeta: folderContext?.externalMasterMeta,
+              initialPage: folderContext?.initialPage,
+              cardContext: cardKey && signal ? { cardKey, signal } : undefined,
+            });
+            return;
+          }
+        }
+
         if (hasActiveToken() && driveConfig.clientId) {
-          const parsed = detectDriveLinkType(urlOrFileId);
-          const resolvedId = parsed ? parsed.id : urlOrFileId;
+          const resolvedId = candidateId;
           let finalName = knownFilename;
           if (!finalName) {
-            const meta = await getDriveFileMetadata(resolvedId, driveConfig);
+            reportProgress('Adatok lekérése...', 5);
+            const meta = await getDriveFileMetadata(resolvedId, driveConfig, signal);
             finalName = meta.name;
           }
           const buffer = await downloadDriveFileBinary(
             resolvedId,
             driveConfig,
-            (status, percent) => {
-              setLoadingStatus(status);
-              setLoadingPercent(percent);
-            }
+            reportProgress,
+            signal
           );
+          if (signal?.aborted) return;
           await openComicFromBuffer(buffer, finalName, {
             id: `drive-${resolvedId}`,
             source: 'drive',
             driveFileId: resolvedId,
             parentFolderId: folderContext?.folderId,
             externalMasterMeta: folderContext?.externalMasterMeta,
+            initialPage: folderContext?.initialPage,
+            cardContext: cardKey && signal ? { cardKey, signal } : undefined,
           });
           return;
         }
 
-        setLoadingStatus('Megosztott Google Drive képregény letöltése...');
-        setLoadingPercent(10);
+        reportProgress('Kapcsolódás...', 0);
 
         const { buffer, filename, fileId } = await downloadSharedDriveLink(
           urlOrFileId,
-          (status, percent) => {
-            setLoadingStatus(status);
-            setLoadingPercent(percent);
-          },
-          knownFilename
+          reportProgress,
+          knownFilename,
+          signal
         );
+
+        if (signal?.aborted) return;
 
         await openComicFromBuffer(buffer, filename, {
           id: `drive-${fileId}`,
@@ -344,20 +530,37 @@ export function App() {
           driveFileId: fileId,
           parentFolderId: folderContext?.folderId,
           externalMasterMeta: folderContext?.externalMasterMeta,
+          initialPage: folderContext?.initialPage,
+          cardContext: cardKey && signal ? { cardKey, signal } : undefined,
         });
       } catch (err: any) {
+        if (signal?.aborted || isAbortError(err)) {
+          return;
+        }
         setErrorMessage(
           err?.message || 'Nem sikerült megnyitni a megosztott Google Drive képregényt.'
         );
-        setLoadingStatus(null);
-        setLoadingPercent(undefined);
+      } finally {
+        if (task && !existingTask) {
+          finishCardDownload(task.controller);
+        }
+        if (!cardKey) {
+          setLoadingStatus(null);
+          setLoadingPercent(undefined);
+        }
       }
     },
-    [driveConfig, openComicFromBuffer]
+    [
+      beginCardDownload,
+      driveConfig,
+      finishCardDownload,
+      openComicFromBuffer,
+      updateCardDownloadProgress,
+    ]
   );
 
   /**
-   * Opens a Shared Google Drive Folder (root folder or subfolder) and reads its metadata.json
+   * Opens a Google Drive Folder (shared or private) and reads its metadata.json — works with ZERO Client ID!
    */
   const handleOpenSharedFolder = useCallback(
     async (
@@ -367,21 +570,34 @@ export function App() {
         knownName?: string;
         originalUrl?: string;
         breadcrumbIndex?: number;
+        silentAutoLoad?: boolean;
+        forceRefresh?: boolean;
       }
     ) => {
       try {
-        setErrorMessage(null);
+        if (!options?.silentAutoLoad) {
+          handleCancelCardDownload();
+          setErrorMessage(null);
+          setLoadingStatus(
+            options?.forceRefresh
+              ? 'Google Drive mappa frissítése...'
+              : 'Google Drive mappa tartalmának betöltése...'
+          );
+          setLoadingPercent(35);
+        }
         setIsLoadingSharedFolder(true);
         setDeepScannedFiles(null);
         setSharedFolderFilter('');
-        setLoadingStatus('Megosztott Google Drive mappa tartalmának betöltése...');
-        setLoadingPercent(35);
 
         const contents = await listSharedDriveFolder(
           folderUrlOrId,
           driveConfig,
-          options?.knownName
+          options?.knownName,
+          { forceRefresh: options?.forceRefresh }
         );
+
+        setIsGoogleSignedIn(hasActiveToken());
+        setGoogleUser(getGoogleUserProfile());
 
         if (contents.folderMetadata) {
           saveCachedFolderMetadataDoc(contents.folderId, contents.folderMetadata);
@@ -410,19 +626,23 @@ export function App() {
           ]);
         }
       } catch (err: any) {
+        setIsGoogleSignedIn(hasActiveToken());
+        setGoogleUser(getGoogleUserProfile());
         if (err?.message === 'NOT_A_FOLDER') {
           throw err;
         }
-        setErrorMessage(
-          err?.message || 'Nem sikerült betölteni a megosztott Google Drive mappát.'
-        );
+        if (!options?.silentAutoLoad) {
+          setErrorMessage(
+            err?.message || 'Nem sikerült betölteni a Google Drive mappát.'
+          );
+        }
       } finally {
         setIsLoadingSharedFolder(false);
         setLoadingStatus(null);
         setLoadingPercent(undefined);
       }
     },
-    [driveConfig]
+    [driveConfig, handleCancelCardDownload]
   );
 
   const handleDeepScanSharedFolder = async () => {
@@ -458,7 +678,7 @@ export function App() {
       const target = (customUrl ?? shareLinkInput).trim();
       if (!target) {
         setErrorMessage(
-          'Kérlek illessz be egy megosztott Google Drive mappa- vagy fájllinket!'
+          'Kérlek illessz be egy Google Drive mappa- vagy fájllinket!'
         );
         return;
       }
@@ -466,7 +686,7 @@ export function App() {
       const detected = detectDriveLinkType(target);
       if (!detected) {
         setErrorMessage(
-          'Érvénytelen Google Drive link! Másold be a mappa vagy képregényfájl megosztási linkjét.'
+          'Érvénytelen Google Drive link! Másold be a mappa vagy képregényfájl linkjét.'
         );
         return;
       }
@@ -500,10 +720,12 @@ export function App() {
   );
 
   const handleOpenDriveFileId = useCallback(
-    async (fileId: string, knownName?: string) => {
+    async (fileId: string, knownName?: string, cardKey?: string) => {
+      if (activeDownloadLockRef.current) return;
+
       if (!driveConfig.clientId) {
         try {
-          await handleOpenSharedFile(fileId, knownName);
+          await handleOpenSharedFile(fileId, knownName, undefined, cardKey);
           return;
         } catch {
           setPendingDriveFileId(fileId);
@@ -512,40 +734,85 @@ export function App() {
         }
       }
 
+      const task = cardKey ? beginCardDownload(cardKey, 'Kapcsolódás...') : null;
+      if (cardKey && !task) return;
+      const signal = task?.signal;
+
+      const reportProgress = (status: string, percent?: number) => {
+        if (signal?.aborted) return;
+        if (cardKey) {
+          updateCardDownloadProgress(cardKey, status, percent);
+        } else {
+          setLoadingStatus(status);
+          setLoadingPercent(percent);
+        }
+      };
+
       try {
         setErrorMessage(null);
-        setLoadingStatus('Google Drive fájl adatainak lekérése...');
-        setLoadingPercent(5);
+        reportProgress('Adatok lekérése...', 5);
+
+        if (knownName) {
+          const cachedBuf = await getCachedComicBinary(`drive-${fileId}`);
+          if (signal?.aborted) return;
+          if (cachedBuf) {
+            await openComicFromBuffer(cachedBuf, knownName, {
+              id: `drive-${fileId}`,
+              source: 'drive',
+              driveFileId: fileId,
+              cardContext: cardKey && signal ? { cardKey, signal } : undefined,
+            });
+            return;
+          }
+        }
 
         let filename = knownName;
         if (!filename) {
-          const meta = await getDriveFileMetadata(fileId, driveConfig);
+          const meta = await getDriveFileMetadata(fileId, driveConfig, signal);
           filename = meta.name;
         }
 
         const buffer = await downloadDriveFileBinary(
           fileId,
           driveConfig,
-          (status, percent) => {
-            setLoadingStatus(status);
-            setLoadingPercent(percent);
-          }
+          reportProgress,
+          signal
         );
 
+        if (signal?.aborted) return;
+
         setIsGoogleSignedIn(true);
+        setGoogleUser(getGoogleUserProfile());
 
         await openComicFromBuffer(buffer, filename, {
           id: `drive-${fileId}`,
           source: 'drive',
           driveFileId: fileId,
+          cardContext: cardKey && signal ? { cardKey, signal } : undefined,
         });
       } catch (err: any) {
+        if (signal?.aborted || isAbortError(err)) {
+          return;
+        }
         setErrorMessage(err?.message || 'Nem sikerült letölteni a fájlt a Google Drive-ról.');
-        setLoadingStatus(null);
-        setLoadingPercent(undefined);
+      } finally {
+        if (task) {
+          finishCardDownload(task.controller);
+        }
+        if (!cardKey) {
+          setLoadingStatus(null);
+          setLoadingPercent(undefined);
+        }
       }
     },
-    [driveConfig, openComicFromBuffer, handleOpenSharedFile]
+    [
+      beginCardDownload,
+      driveConfig,
+      finishCardDownload,
+      handleOpenSharedFile,
+      openComicFromBuffer,
+      updateCardDownloadProgress,
+    ]
   );
 
   const startupHandledRef = useRef(false);
@@ -554,26 +821,41 @@ export function App() {
     if (startupHandledRef.current) return;
     startupHandledRef.current = true;
 
-    const { fileIds, shareUrl, folderUrl } = parseDriveOpenWithParams();
-    if (folderUrl) {
-      handleSubmitDriveLink(folderUrl);
-    } else if (shareUrl) {
-      handleSubmitDriveLink(shareUrl);
-    } else if (fileIds.length > 0) {
-      handleOpenDriveFileId(fileIds[0]);
-    } else {
-      const saved = getSavedDriveFolders();
-      if (saved.length > 0) {
-        handleOpenSharedFolder(saved[0].id, {
-          isRoot: true,
-          knownName: saved[0].name,
-          originalUrl: saved[0].url,
-        });
+    (async () => {
+      // 1. Check if returning from Google OAuth 2.0 full-page redirect (#access_token=...)
+      const redirectRes = await consumeOAuthRedirectCallback();
+      if (redirectRes.authenticated) {
+        setIsGoogleSignedIn(true);
+        setGoogleUser(getGoogleUserProfile());
+        if (redirectRes.pendingFolderId) {
+          handleOpenSharedFolder(redirectRes.pendingFolderId, { isRoot: true });
+          return;
+        }
       }
-    }
+
+      // 2. Check query string params (?folder=..., ?url=..., ?fileId=...) or saved folders
+      const { fileIds, shareUrl, folderUrl } = parseDriveOpenWithParams();
+      if (folderUrl) {
+        handleSubmitDriveLink(folderUrl);
+      } else if (shareUrl) {
+        handleSubmitDriveLink(shareUrl);
+      } else if (fileIds.length > 0) {
+        handleOpenDriveFileId(fileIds[0]);
+      } else {
+        const saved = getSavedDriveFolders();
+        if (saved.length > 0) {
+          handleOpenSharedFolder(saved[0].id, {
+            isRoot: true,
+            knownName: saved[0].name,
+            originalUrl: saved[0].url,
+            silentAutoLoad: true,
+          });
+        }
+      }
+    })();
   }, [handleOpenDriveFileId, handleSubmitDriveLink, handleOpenSharedFolder]);
 
-  // Silent auto-refresh on tab focus (picks up newly uploaded CBRs AND updated metadata.json!)
+  // Silent auto-refresh on tab focus
   useEffect(() => {
     if (!activeSharedFolder || activeComic || deepScannedFiles) return;
 
@@ -598,7 +880,7 @@ export function App() {
   }, [activeSharedFolder, activeComic, deepScannedFiles, driveConfig]);
 
   const handleLocalFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || activeDownloadLockRef.current) return;
 
     const file = files[0];
     if (!/\.(cbr|cbz|rar|zip)$/i.test(file.name)) {
@@ -653,25 +935,33 @@ export function App() {
   };
 
   const handleOpenFolderEntry = async (entry: LocalFolderComicEntry) => {
+    const cardKey = `local-${entry.id}`;
+    const task = beginCardDownload(cardKey, 'Beolvasás...');
+    if (!task) return;
+
     try {
-      setErrorMessage(null);
-      setLoadingStatus(`"${entry.name}" betöltése a mappából...`);
-      setLoadingPercent(10);
       const file = await entry.getFile();
+      if (task.signal.aborted) return;
+      updateCardDownloadProgress(cardKey, 'Beolvasás...', 40);
       const buffer = await file.arrayBuffer();
+      if (task.signal.aborted) return;
       const extMaster = lookupFromFolderMetadata(localFolderMetadata, entry.name);
       await openComicFromBuffer(buffer, entry.name, {
         id: entry.id,
         source: 'local',
         externalMasterMeta: extMaster,
+        cardContext: { cardKey, signal: task.signal },
       });
     } catch (err: any) {
+      if (task.signal.aborted || isAbortError(err)) return;
       setErrorMessage(err?.message || 'Hiba a mappában lévő fájl megnyitásakor.');
-      setLoadingStatus(null);
+    } finally {
+      finishCardDownload(task.controller);
     }
   };
 
   const handleOpenDemoComic = async () => {
+    if (activeDownloadLockRef.current) return;
     setLoadingStatus('Bemutató képregény összeállítása...');
     setLoadingPercent(10);
     const { buffer, filename } = await generateDemoCbzArchive();
@@ -682,38 +972,61 @@ export function App() {
   };
 
   const handleReopenFromShelf = async (item: ComicItem) => {
-    setErrorMessage(null);
-    const fallbackFilename = item.filename || `${item.title}.${item.format.toLowerCase()}`;
-    const cachedBuffer = await getCachedComicBinary(item.id);
-    if (cachedBuffer) {
-      await openComicFromBuffer(cachedBuffer, fallbackFilename, {
-        id: item.id,
-        source: item.source,
-        driveFileId: item.driveFileId,
-        parentFolderId: item.parentFolderId,
-        externalMasterMeta: item.metadata,
-        initialPage: item.currentPage,
-      });
-      return;
-    }
+    const cardKey = `shelf-${item.id}`;
+    const task = beginCardDownload(cardKey, 'Megnyitás...');
+    if (!task) return;
 
-    if (item.source === 'drive' && item.driveFileId) {
-      await handleOpenSharedFile(item.driveFileId, fallbackFilename, {
-        folderId: item.parentFolderId,
-        externalMasterMeta: item.metadata,
-      });
-      return;
-    }
+    try {
+      const fallbackFilename = item.filename || `${item.title}.${item.format.toLowerCase()}`;
+      const cachedBuffer = await getCachedComicBinary(item.id);
+      if (task.signal.aborted) return;
 
-    if (item.source === 'demo') {
-      await handleOpenDemoComic();
-      return;
-    }
+      if (cachedBuffer) {
+        await openComicFromBuffer(cachedBuffer, fallbackFilename, {
+          id: item.id,
+          source: item.source,
+          driveFileId: item.driveFileId,
+          parentFolderId: item.parentFolderId,
+          externalMasterMeta: item.metadata,
+          initialPage: item.currentPage,
+          cardContext: { cardKey, signal: task.signal },
+        });
+        return;
+      }
 
-    setErrorMessage(
-      `A(z) "${item.title}" helyi fájl gyorsítótára lejárt. Kérlek válaszd ki újra a fájlt!`
-    );
-    fileInputRef.current?.click();
+      if (item.source === 'drive' && item.driveFileId) {
+        await handleOpenSharedFile(
+          item.driveFileId,
+          fallbackFilename,
+          {
+            folderId: item.parentFolderId,
+            externalMasterMeta: item.metadata,
+            initialPage: item.currentPage,
+          },
+          cardKey,
+          task
+        );
+        return;
+      }
+
+      if (item.source === 'demo') {
+        const { buffer, filename } = await generateDemoCbzArchive();
+        if (task.signal.aborted) return;
+        await openComicFromBuffer(buffer, filename, {
+          id: 'demo-cyber-budapest-2099',
+          source: 'demo',
+          cardContext: { cardKey, signal: task.signal },
+        });
+        return;
+      }
+
+      setErrorMessage(
+        `A(z) "${item.title}" helyi fájl gyorsítótára lejárt. Kérlek válaszd ki újra a fájlt!`
+      );
+      fileInputRef.current?.click();
+    } finally {
+      finishCardDownload(task.controller);
+    }
   };
 
   /**
@@ -903,6 +1216,70 @@ export function App() {
     triggerJsonDownload('metadata.json', serializeFolderMetadataJson(exportDoc));
   };
 
+  const handleGoogleSignIn = async (overrideConfig?: GoogleDriveConfig) => {
+    const activeCfg = overrideConfig || driveConfig;
+    if (!activeCfg.clientId) {
+      setIsConfigOpen(true);
+      return;
+    }
+    try {
+      setErrorMessage(null);
+      setIsScanningDrive(true);
+      await authenticateGoogleDrive(activeCfg);
+      setIsGoogleSignedIn(true);
+      setGoogleUser(getGoogleUserProfile());
+
+      if (!activeSharedFolder && savedDriveFolders.length > 0) {
+        await handleOpenSharedFolder(savedDriveFolders[0].id, {
+          isRoot: true,
+          knownName: savedDriveFolders[0].name,
+          originalUrl: savedDriveFolders[0].url,
+          forceRefresh: true,
+        });
+      } else if (!activeSharedFolder) {
+        setIsDriveFolderPickerOpen(true);
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Hiba a Google-fiók csatlakoztatása közben.');
+    } finally {
+      setIsScanningDrive(false);
+    }
+  };
+
+  const handleGoogleRedirectSignIn = () => {
+    if (!driveConfig.clientId) {
+      setIsConfigOpen(true);
+      return;
+    }
+    try {
+      setErrorMessage(null);
+      startGoogleOAuthRedirect(driveConfig, savedDriveFolders[0]?.id);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Nem sikerült elindítani a Google OAuth átirányítást.');
+    }
+  };
+
+  const handleOpenDriveFolderBrowser = async () => {
+    if (!driveConfig.clientId) {
+      setIsConfigOpen(true);
+      return;
+    }
+    try {
+      setErrorMessage(null);
+      if (!hasActiveToken()) {
+        setIsScanningDrive(true);
+        await authenticateGoogleDrive(driveConfig);
+        setIsGoogleSignedIn(true);
+        setGoogleUser(getGoogleUserProfile());
+      }
+      setIsDriveFolderPickerOpen(true);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Hiba a Google-belépés során.');
+    } finally {
+      setIsScanningDrive(false);
+    }
+  };
+
   const handleGoogleSignInAndScan = async () => {
     if (!driveConfig.clientId) {
       setIsConfigOpen(true);
@@ -913,6 +1290,7 @@ export function App() {
       setIsScanningDrive(true);
       const files = await listDriveComics(driveConfig);
       setIsGoogleSignedIn(true);
+      setGoogleUser(getGoogleUserProfile());
       setDriveFiles(files);
       if (files.length === 0) {
         setErrorMessage('Nem találtunk .cbr vagy .cbz fájlt a Google Drive fiókodban.');
@@ -924,36 +1302,27 @@ export function App() {
     }
   };
 
-  const handleLaunchDrivePicker = async () => {
-    if (!driveConfig.clientId) {
-      setIsConfigOpen(true);
-      return;
-    }
-    try {
-      setErrorMessage(null);
-      const picked = await openGoogleDrivePicker(driveConfig);
-      setIsGoogleSignedIn(true);
-      if (picked) {
-        await handleOpenDriveFileId(picked.id, picked.name);
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Hiba a Google Drive fájlválasztó megnyitásakor.');
-    }
-  };
-
   const handleGoogleSignOut = () => {
     signOutGoogleDrive();
     setIsGoogleSignedIn(false);
+    setGoogleUser(null);
     setDriveFiles([]);
   };
 
-  const handleSaveDriveConfig = (newConfig: GoogleDriveConfig) => {
+  const handleSaveDriveConfig = (
+    newConfig: GoogleDriveConfig,
+    signInImmediately = false
+  ) => {
     setDriveConfig(newConfig);
     saveGoogleDriveConfig(newConfig);
     if (pendingDriveFileId && newConfig.clientId) {
       const idToOpen = pendingDriveFileId;
       setPendingDriveFileId(null);
       setTimeout(() => handleOpenDriveFileId(idToOpen), 200);
+      return;
+    }
+    if (signInImmediately && newConfig.clientId) {
+      setTimeout(() => handleGoogleSignIn(newConfig), 150);
     }
   };
 
@@ -1049,8 +1418,8 @@ export function App() {
       )
     : undefined;
 
-  // Filter subfolders & files in activeSharedFolder (searching filename AND metadata!)
-  const normalizedQuery = sharedFolderFilter.trim().toLowerCase();
+  // Filter subfolders & files in activeSharedFolder (searching filename AND metadata, NFC-normalized!)
+  const normalizedQuery = sharedFolderFilter.trim().toLowerCase().normalize('NFC');
   const matchesMetadataQuery = (
     filename: string,
     cacheKey: string,
@@ -1058,7 +1427,7 @@ export function App() {
     driveId?: string
   ) => {
     if (!normalizedQuery) return true;
-    if (filename.toLowerCase().includes(normalizedQuery)) return true;
+    if (filename.normalize('NFC').toLowerCase().includes(normalizedQuery)) return true;
     const m = mergeDefinedFields(
       getMemoryCachedEmbeddedMeta(cacheKey),
       lookupFromFolderMetadata(folderDoc, filename, driveId),
@@ -1067,19 +1436,19 @@ export function App() {
     if (!m) return false;
     return [m.title, m.series, m.writer, m.publisher, m.genre, m.summary]
       .filter(Boolean)
-      .some((val) => val!.toLowerCase().includes(normalizedQuery));
+      .some((val) => val!.normalize('NFC').toLowerCase().includes(normalizedQuery));
   };
 
   const filteredSubfolders = activeSharedFolder
     ? activeSharedFolder.subfolders.filter((sf) =>
-        sf.name.toLowerCase().includes(normalizedQuery)
+        sf.name.normalize('NFC').toLowerCase().includes(normalizedQuery)
       )
     : [];
 
   const filteredSharedFiles = deepScannedFiles
     ? deepScannedFiles.filter(
         (f) =>
-          f.folderPath.toLowerCase().includes(normalizedQuery) ||
+          f.folderPath.normalize('NFC').toLowerCase().includes(normalizedQuery) ||
           matchesMetadataQuery(
             f.name,
             `drive-${f.id}`,
@@ -1095,7 +1464,7 @@ export function App() {
 
   return (
     <div
-      className="min-h-screen bg-slate-950 text-slate-100 flex flex-col"
+      className="min-h-screen app-canvas text-slate-900 dark:text-zinc-100 flex flex-col transition-colors duration-200"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1119,24 +1488,24 @@ export function App() {
       />
 
       {/* Top Header */}
-      <header className="border-b border-slate-800/80 bg-slate-900/60 backdrop-blur-md sticky top-0 z-30">
+      <header className="app-header backdrop-blur-xl sticky top-0 z-30 transition-colors">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-[4.25rem] py-2 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
             <img
-              src="/cbdrive-logo.png"
+              src={`${import.meta.env.BASE_URL}cbdrive-logo.png?v=2`}
               alt="CBdrive"
-              className="w-12 h-12 sm:w-14 sm:h-14 object-contain shrink-0 drop-shadow-[0_2px_8px_rgba(0,0,0,0.5)] hover:scale-105 transition-transform duration-200"
+              className="w-11 h-11 sm:w-12 sm:h-12 object-contain shrink-0 drop-shadow-[0_4px_10px_rgba(14,165,233,0.25)] hover:scale-105 transition-transform duration-200"
             />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="font-bold text-lg sm:text-xl tracking-tight text-white">
+                <span className="font-extrabold text-lg sm:text-xl tracking-tight text-slate-900 dark:text-white">
                   CBdrive
                 </span>
-                <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-full bg-sky-500/12 text-sky-700 border border-sky-500/25 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30">
                   CBR &amp; CBZ
                 </span>
               </div>
-              <p className="text-xs text-slate-400 hidden sm:block truncate">
+              <p className="text-xs text-slate-500 dark:text-slate-300 hidden sm:block truncate">
                 Képregényolvasó CBR &amp; CBZ támogatással, helyi és megosztott mappa kezeléssel
               </p>
             </div>
@@ -1145,28 +1514,77 @@ export function App() {
           <div className="flex items-center gap-2">
             <button
               onClick={handleOpenDemoComic}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-xs sm:text-sm font-medium border border-slate-700 transition"
+              disabled={Boolean(cardDownload)}
+              className="app-subcard flex items-center gap-1.5 px-3.5 py-2 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-800 dark:text-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs sm:text-sm font-medium transition"
             >
-              <Sparkles className="w-4 h-4 text-amber-400" />
-              <span>Demó Képregény</span>
+              <Sparkles className="w-4 h-4 text-amber-500 dark:text-amber-400" />
+              <span className="hidden xs:inline sm:inline">Demó Képregény</span>
             </button>
 
             {isGoogleSignedIn ? (
+              <div className="flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 dark:bg-emerald-950/60 dark:border-emerald-500/40 dark:text-emerald-200 text-xs">
+                {googleUser?.picture ? (
+                  <img
+                    src={googleUser.picture}
+                    alt={googleUser.name || 'Google'}
+                    className="w-5 h-5 rounded-full"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : null}
+                <span className="hidden md:inline max-w-[150px] truncate font-medium">
+                  {googleUser?.email || googleUser?.name || 'Google Fiók Aktív'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleGoogleSignOut}
+                  className="p-1 rounded-lg hover:bg-rose-500/20 text-emerald-700 hover:text-rose-700 dark:text-emerald-300 dark:hover:text-rose-200 transition"
+                  title="Kijelentkezés a Google Drive-ból"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : driveConfig.clientId ? (
               <button
-                onClick={handleGoogleSignOut}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-950/50 hover:bg-rose-950/60 border border-emerald-500/40 hover:border-rose-500/40 text-emerald-300 hover:text-rose-200 text-xs sm:text-sm font-medium transition"
-                title="Kijelentkezés a Google Drive-ból"
+                type="button"
+                onClick={() => handleGoogleSignIn()}
+                disabled={isScanningDrive}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs sm:text-sm font-semibold shadow-md shadow-sky-600/20 transition disabled:opacity-50"
               >
-                <LogOut className="w-4 h-4" />
-                <span className="hidden md:inline">Google Fiók Aktív</span>
+                <LogIn className="w-4 h-4" />
+                <span className="hidden sm:inline">Belépés Google-lel</span>
               </button>
             ) : null}
+
+            {/* Light / Dark Mode Switcher */}
+            <button
+              type="button"
+              onClick={toggleThemeMode}
+              className="app-subcard flex items-center gap-1.5 px-2.5 py-2 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-800 dark:text-white transition"
+              title={
+                themeMode === 'dark'
+                  ? 'Váltás világos módra (Light Mode)'
+                  : 'Váltás sötét módra (Dark Mode)'
+              }
+              aria-label="Téma váltása (világos / sötét mód)"
+            >
+              {themeMode === 'dark' ? (
+                <>
+                  <Sun className="w-4 h-4 text-amber-400" />
+                  <span className="hidden md:inline text-xs font-medium">Világos</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-4 h-4 text-slate-700" />
+                  <span className="hidden md:inline text-xs font-medium">Sötét</span>
+                </>
+              )}
+            </button>
 
             {!hasEnvClientId && (
               <button
                 onClick={() => setIsConfigOpen(true)}
-                className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 transition"
-                title="Fejlesztői beállítások (Google OAuth Client ID)"
+                className="app-subcard p-2 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-600 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white transition"
+                title="Haladó (opcionális): Google OAuth Client ID privát mappákhoz"
               >
                 <Settings className="w-4 h-4" />
               </button>
@@ -1176,16 +1594,16 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-10">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         {errorMessage && (
-          <div className="p-4 rounded-2xl bg-rose-950/60 border border-rose-500/40 flex items-start justify-between gap-3 text-rose-200">
+          <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 dark:bg-rose-950/70 dark:border-rose-500/40 dark:text-rose-200 flex items-start justify-between gap-3 shadow-md">
             <div className="flex items-center gap-3 text-sm">
-              <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
+              <AlertCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
               <span>{errorMessage}</span>
             </div>
             <button
               onClick={() => setErrorMessage(null)}
-              className="text-xs text-rose-300 hover:text-white underline shrink-0"
+              className="text-xs text-rose-700 hover:text-rose-950 dark:text-rose-300 dark:hover:text-white underline shrink-0 font-medium"
             >
               Bezárás
             </button>
@@ -1193,216 +1611,314 @@ export function App() {
         )}
 
         {loadingStatus && (
-          <div className="p-6 rounded-2xl bg-indigo-950/50 border border-indigo-500/40 shadow-xl space-y-3">
+          <div className="app-window p-5 space-y-3">
             <div className="flex items-center justify-between text-sm">
-              <span className="font-medium text-indigo-200 flex items-center gap-2.5">
-                <RefreshCw className="w-4 h-4 text-indigo-400 animate-spin" />
+              <span className="font-medium text-slate-800 dark:text-slate-200 flex items-center gap-2.5">
+                <RefreshCw className="w-4 h-4 text-sky-600 dark:text-sky-400 animate-spin" />
                 {loadingStatus}
               </span>
               {loadingPercent !== undefined && (
-                <span className="font-mono text-xs text-indigo-300">{loadingPercent}%</span>
+                <span className="font-mono text-xs text-sky-700 dark:text-sky-300">
+                  {loadingPercent}%
+                </span>
               )}
             </div>
-            <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+            <div className="w-full h-2 bg-slate-200 dark:bg-[#0e1117] rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-all duration-200"
+                className="h-full bg-gradient-to-r from-sky-500 to-emerald-400 transition-all duration-200"
                 style={{ width: `${loadingPercent ?? 30}%` }}
               />
             </div>
           </div>
         )}
 
-        {/* Top Cards Section */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left 5 cols: Local File or Local Folder */}
+        {/* Hidden local file input kept mounted even when top panel is collapsed */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".cbr,.cbz,.rar,.zip"
+          className="hidden"
+          onChange={(e) => handleLocalFiles(e.target.files)}
+        />
+
+        {/* Collapsible Top Source Panels (Collapsed by default) */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          {/* Left 5 cols: Collapsible Local File or Local Folder Window */}
           <div
-            className={`lg:col-span-5 rounded-3xl border-2 border-dashed p-6 transition-all flex flex-col justify-between ${
-              isDragging
-                ? 'border-indigo-400 bg-indigo-950/40 scale-[1.01]'
-                : 'border-slate-800 hover:border-indigo-500/50 bg-slate-900/40'
+            className={`lg:col-span-5 app-window overflow-hidden transition-all ${
+              isDragging ? '!border-sky-500 ring-4 ring-sky-500/20' : ''
             }`}
           >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".cbr,.cbz,.rar,.zip"
-              className="hidden"
-              onChange={(e) => handleLocalFiles(e.target.files)}
-            />
-
-            <div className="space-y-3">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-xs font-medium">
-                <Upload className="w-3.5 h-3.5" />
-                Helyi Fájlok &amp; Szinkronizált Mappák
-              </div>
-
-              <h2 className="text-lg font-bold text-white">
-                Fájl vagy Helyi Mappa Megnyitása
-              </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Húzz ide egy <code>.cbr</code> / <code>.cbz</code> fájlt, vagy válassz ki egy
-                mappát (a <code>ComicInfo.xml</code> és <code>metadata.json</code> adatokat is
-                beolvassa és szerkeszti).
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-6">
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/20 transition"
-              >
-                <Upload className="w-4 h-4 shrink-0" />
-                <span>Fájl Kiválasztása</span>
-              </button>
-
-              <button
-                onClick={handleAttachFolder}
-                className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs sm:text-sm font-semibold border border-slate-700 transition"
-              >
-                <FolderOpen className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>Helyi Mappa</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Right 7 cols: Google Drive Shared Root Folder / File Link + Google Sign-In */}
-          <div className="lg:col-span-7 rounded-3xl border border-slate-800 bg-gradient-to-b from-slate-900/80 to-slate-900/40 p-6 flex flex-col justify-between space-y-4">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 text-xs font-medium">
-                  <Cloud className="w-3.5 h-3.5" />
-                  Google Drive Mappa &amp; Fájl Csatolás
-                </div>
-                <span className="text-[11px] text-slate-400">
-                  ComicInfo.xml + metadata.json támogatással
-                </span>
-              </div>
-
-              <h3 className="text-lg font-bold text-white">
-                Megosztott Google Drive Mappa vagy Fájl Megnyitása
-              </h3>
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSubmitDriveLink();
-              }}
-              className="space-y-2"
+            <button
+              type="button"
+              onClick={() => setIsLocalPanelOpen((prev) => !prev)}
+              aria-expanded={isLocalPanelOpen}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/90 dark:hover:bg-white/[0.03] transition"
             >
-              <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
-                <Link2 className="w-3.5 h-3.5 text-sky-400" />
-                Illeszd be a megosztott Google Drive <strong>Mappa</strong> (vagy fájl) linkjét:
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={shareLinkInput}
-                  onChange={(e) => setShareLinkInput(e.target.value)}
-                  placeholder="https://drive.google.com/drive/folders/... (vagy .../file/d/...)"
-                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700/90 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
-                />
-                <button
-                  type="submit"
-                  disabled={isLoadingSharedFolder}
-                  className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold shrink-0 shadow-lg shadow-sky-600/20 transition"
-                >
-                  Csatolás
-                </button>
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="p-2 rounded-xl bg-amber-500/12 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400 shrink-0">
+                  <Upload className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <span className="text-sm font-bold text-slate-900 dark:text-white block truncate">
+                    Helyi Fájlok &amp; Szinkronizált Mappák
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-300 block truncate">
+                    {attachedFolderName
+                      ? `Aktív helyi mappa: ${attachedFolderName}`
+                      : 'CBR / CBZ fájl vagy helyi mappa megnyitása'}
+                  </span>
+                </div>
               </div>
-              <p className="text-[11px] text-slate-500">
-                Ha a mappában található <code>metadata.json</code>, az elsőbbséget élvez (master) a
-                belső <code>ComicInfo.xml</code> adatokkal szemben, és a kártyák ceruza ikonjával
-                szerkeszthető!
-              </p>
-            </form>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-400 dark:text-slate-300 shrink-0 transition-transform duration-200 ${
+                  isLocalPanelOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
 
-            {savedDriveFolders.length > 0 && (
-              <div className="space-y-1.5 pt-1">
-                <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                  Mentett Google Drive Mappáid:
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  {savedDriveFolders.map((folder) => {
-                    const isActiveRoot = folderBreadcrumbs[0]?.id === folder.id;
-                    return (
-                      <div
-                        key={folder.id}
-                        onClick={() =>
-                          handleOpenSharedFolder(folder.id, {
-                            isRoot: true,
-                            knownName: folder.name,
-                            originalUrl: folder.url,
-                          })
-                        }
-                        className={`cursor-pointer inline-flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-xl text-xs font-medium border transition ${
-                          isActiveRoot
-                            ? 'bg-sky-500/20 border-sky-500/60 text-sky-200'
-                            : 'bg-slate-950/80 hover:bg-slate-800 border-slate-800 text-slate-300'
-                        }`}
-                      >
-                        <Folder className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                        <span className="truncate max-w-[180px]">{folder.name}</span>
-                        <button
-                          type="button"
-                          onClick={(e) => handleRemoveSavedFolder(e, folder.id)}
-                          className="p-1 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 transition"
-                          title="Mappa eltávolítása a mentettek közül"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    );
-                  })}
+            {isLocalPanelOpen && (
+              <div className="px-5 pb-5 pt-3.5 border-t border-slate-200/90 dark:border-[#2c3446] space-y-4">
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Húzz ide egy{' '}
+                  <code className="font-mono text-sky-600 dark:text-sky-300">.cbr</code> /{' '}
+                  <code className="font-mono text-sky-600 dark:text-sky-300">.cbz</code> fájlt,
+                  vagy válassz ki egy mappát (a <code>ComicInfo.xml</code> és{' '}
+                  <code>metadata.json</code> adatokat is beolvassa és szerkeszti).
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={Boolean(cardDownload)}
+                    className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-semibold shadow-md shadow-sky-600/20 transition"
+                  >
+                    <Upload className="w-4 h-4 shrink-0" />
+                    <span>Fájl Kiválasztása</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAttachFolder}
+                    className="app-subcard flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-semibold transition"
+                  >
+                    <FolderOpen className="w-4 h-4 text-amber-500 dark:text-amber-400 shrink-0" />
+                    <span>Helyi Mappa</span>
+                  </button>
                 </div>
               </div>
             )}
+          </div>
 
-            <div className="border-t border-slate-800/80 pt-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-              <div className="text-xs text-slate-400">
-                <strong className="text-slate-200 block">Google Drive Fiók &amp; Mentés</strong>
-                Privát fájlok elérése és közvetlen <code>metadata.json</code> írás a Drive-ra
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleGoogleSignInAndScan}
-                  disabled={isScanningDrive}
-                  className="flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-900 text-xs font-semibold shadow transition disabled:opacity-50"
-                >
-                  <LogIn className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>
-                    {isScanningDrive
-                      ? 'Betöltés...'
-                      : isGoogleSignedIn
-                      ? 'Drive Frissítése'
-                      : 'Belépés Google-lel'}
+          {/* Right 7 cols: Collapsible Shared Google Drive Folder Window */}
+          <div className="lg:col-span-7 app-window overflow-hidden transition-all">
+            <button
+              type="button"
+              onClick={() => setIsDrivePanelOpen((prev) => !prev)}
+              aria-expanded={isDrivePanelOpen}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/90 dark:hover:bg-white/[0.03] transition"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="p-2 rounded-xl bg-sky-500/12 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400 shrink-0">
+                  <Cloud className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                      Megosztott Google Drive Mappa &amp; Fájl
+                    </span>
+                    {savedDriveFolders.length > 0 && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/12 text-sky-700 border border-sky-500/25 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-500/30">
+                        {savedDriveFolders.length} mentett
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-300 block truncate">
+                    {activeSharedFolder
+                      ? `Megnyitva: ${activeSharedFolder.folderName} • Kattints más mappa csatolásához`
+                      : 'Google Drive mappa vagy fájllink csatolása (Client ID nélkül)'}
                   </span>
-                </button>
+                </div>
+              </div>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-400 dark:text-slate-300 shrink-0 transition-transform duration-200 ${
+                  isDrivePanelOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
 
-                {driveConfig.clientId && (
-                  <button
-                    type="button"
-                    onClick={handleLaunchDrivePicker}
-                    className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition"
-                    title="Google Drive Fájlválasztó ablak"
-                  >
-                    <ExternalLink className="w-4 h-4" />
-                  </button>
+            {isDrivePanelOpen && (
+              <div className="px-5 pb-5 pt-3.5 border-t border-slate-200/90 dark:border-[#2c3446] space-y-4">
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Oszd meg a Drive mappádat{' '}
+                  <strong className="text-slate-900 dark:text-slate-200">
+                    „A link birtokában bárki (Olvasó)”
+                  </strong>{' '}
+                  módban, illeszd be a linkjét, és máris tallózhatod az almappákat és a
+                  képregényeket borító-előnézettel!
+                </p>
+
+                {/* Primary Zero-Config Action: Paste Shared Google Drive Folder or File URL */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSubmitDriveLink();
+                  }}
+                  className="space-y-1.5"
+                >
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                    Megosztott Google Drive mappa (vagy .cbr / .cbz fájl) linkje:
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={shareLinkInput}
+                      onChange={(e) => setShareLinkInput(e.target.value)}
+                      placeholder="https://drive.google.com/drive/folders/..."
+                      className="app-input flex-1 px-3.5 py-2 rounded-xl text-xs sm:text-sm"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isLoadingSharedFolder}
+                      className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold shrink-0 shadow-md shadow-sky-600/25 transition"
+                    >
+                      Mappa Csatolása
+                    </button>
+                  </div>
+                </form>
+
+                {/* Saved Google Drive Folders */}
+                {savedDriveFolders.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-[#2c3446]">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Mentett Google Drive Mappáid:
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {savedDriveFolders.map((folder) => {
+                        const isActiveRoot = folderBreadcrumbs[0]?.id === folder.id;
+                        return (
+                          <div
+                            key={folder.id}
+                            onClick={() =>
+                              handleOpenSharedFolder(folder.id, {
+                                isRoot: true,
+                                knownName: folder.name,
+                                originalUrl: folder.url,
+                              })
+                            }
+                            className={`cursor-pointer inline-flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-xl text-xs font-medium border transition ${
+                              isActiveRoot
+                                ? 'bg-sky-500/15 border-sky-500/50 text-sky-800 dark:bg-sky-500/20 dark:border-sky-400/60 dark:text-sky-200 shadow-sm'
+                                : 'app-subcard hover:bg-slate-200/70 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            <Folder className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                            <span className="truncate max-w-[180px]">{folder.name}</span>
+                            <button
+                              type="button"
+                              onClick={(e) => handleRemoveSavedFolder(e, folder.id)}
+                              className="p-1 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-300 transition"
+                              title="Mappa eltávolítása a mentettek közül"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional Google OAuth Section — shown ONLY when a Client ID was explicitly configured */}
+                {(isGoogleSignedIn || Boolean(driveConfig.clientId)) && (
+                  <div className="pt-2 border-t border-slate-200 dark:border-[#2c3446]">
+                    {!isGoogleSignedIn ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Privát mappákhoz vagy közvetlen Drive-mentéshez:
+                        </span>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={handleGoogleRedirectSignIn}
+                            className="text-[11px] text-slate-500 hover:text-sky-600 dark:text-slate-400 dark:hover:text-sky-300 underline"
+                          >
+                            Redirect belépés
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleGoogleSignIn()}
+                            disabled={isScanningDrive}
+                            className="app-subcard inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-800 dark:text-slate-100 font-semibold transition"
+                          >
+                            <LogIn className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                            <span>{isScanningDrive ? 'Belépés...' : 'Belépés Google-fiókkal'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 dark:bg-emerald-950/35 dark:border-emerald-500/30 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {googleUser?.picture ? (
+                            <img
+                              src={googleUser.picture}
+                              alt={googleUser.name || 'Google'}
+                              className="w-7 h-7 rounded-full border border-emerald-500/40 shrink-0"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <div className="w-7 h-7 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 flex items-center justify-center text-xs font-bold shrink-0">
+                              G
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              {googleUser?.name || 'Bejelentkezve Google-fiókkal'}
+                            </p>
+                            <p className="text-[11px] text-emerald-700 dark:text-emerald-300/90 truncate">
+                              {googleUser?.email || 'Google Drive hozzáférés aktív'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleOpenDriveFolderBrowser}
+                            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition shadow-sm"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>Drive Tallózása</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleGoogleSignInAndScan}
+                            disabled={isScanningDrive}
+                            className="app-subcard px-2.5 py-1.5 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-200 text-xs font-medium transition"
+                            title="Összes CBR/CBZ fájl keresése a teljes Drive-on"
+                          >
+                            <FolderSearch className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
-            </div>
+            )}
           </div>
         </section>
 
-        {/* Active Shared Google Drive Folder Browser */}
+        {/* Active Shared Google Drive Folder Browser Window */}
         {activeSharedFolder && (
-          <section className="rounded-3xl border border-sky-500/30 bg-slate-900/50 p-6 space-y-5 shadow-xl">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+          <section className="app-window p-6 space-y-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-[#2c3446] pb-4">
               <div className="space-y-1.5 min-w-0">
-                <div className="flex items-center flex-wrap gap-1 text-xs text-slate-400">
-                  <Cloud className="w-4 h-4 text-sky-400 mr-1 shrink-0" />
+                <div className="flex items-center flex-wrap gap-1 text-xs text-slate-500 dark:text-slate-400">
+                  <Cloud className="w-4 h-4 text-sky-600 dark:text-sky-400 mr-1 shrink-0" />
                   {folderBreadcrumbs.map((crumb, idx) => {
                     const isLast = idx === folderBreadcrumbs.length - 1;
                     return (
@@ -1417,28 +1933,30 @@ export function App() {
                               breadcrumbIndex: idx,
                             })
                           }
-                          className={`px-2 py-0.5 rounded-lg transition ${
+                          className={`px-2.5 py-0.5 rounded-lg transition ${
                             isLast && !deepScannedFiles
-                              ? 'font-bold text-white bg-sky-500/20 border border-sky-500/30'
-                              : 'hover:bg-slate-800 hover:text-sky-300 text-slate-300'
+                              ? 'font-bold text-sky-900 bg-sky-500/15 border border-sky-500/30 dark:text-white dark:bg-sky-500/20 dark:border-sky-500/35'
+                              : 'hover:bg-slate-100 hover:text-sky-700 text-slate-700 dark:hover:bg-white/10 dark:hover:text-sky-300 dark:text-slate-300'
                           }`}
                         >
                           {crumb.name}
                         </button>
-                        {!isLast && <ChevronRight className="w-3.5 h-3.5 text-slate-600" />}
+                        {!isLast && (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-slate-600" />
+                        )}
                       </React.Fragment>
                     );
                   })}
 
                   {activeSharedFolder.metadataFileId && (
-                    <span className="ml-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
+                    <span className="ml-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                       <FileJson className="w-3 h-3" />
                       metadata.json aktív
                     </span>
                   )}
                 </div>
 
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-slate-500 dark:text-slate-300">
                   {deepScannedFiles
                     ? `Összesen ${deepScannedFiles.length} képregény az almappákból összegyűjtve`
                     : `${activeSharedFolder.subfolders.length} almappa • ${activeSharedFolder.files.length} képregény ebben a mappában`}
@@ -1447,13 +1965,13 @@ export function App() {
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                  <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-300 absolute left-3 top-2.5" />
                   <input
                     type="text"
                     value={sharedFolderFilter}
                     onChange={(e) => setSharedFolderFilter(e.target.value)}
                     placeholder="Cím, sorozat, író keresése..."
-                    className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 w-44 sm:w-56"
+                    className="app-input pl-8 pr-3 py-1.5 rounded-xl text-xs w-44 sm:w-56"
                   />
                 </div>
 
@@ -1461,10 +1979,10 @@ export function App() {
                   <button
                     type="button"
                     onClick={handleExportCurrentFolderMetadataJson}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition"
+                    className="app-subcard flex items-center gap-1.5 px-3 py-1.5 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-100 text-xs font-medium transition"
                     title="A mappához tartozó metadata.json sablon / aktuális állapot letöltése"
                   >
-                    <Download className="w-3.5 h-3.5 text-sky-400" />
+                    <Download className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                     <span className="hidden sm:inline">metadata.json</span>
                   </button>
                 )}
@@ -1474,7 +1992,7 @@ export function App() {
                     type="button"
                     onClick={handleDeepScanSharedFolder}
                     disabled={isLoadingSharedFolder}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 text-xs font-medium transition"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500/12 hover:bg-sky-500/20 border border-sky-500/25 text-sky-700 dark:bg-sky-500/20 dark:hover:bg-sky-500/30 dark:border-sky-400/40 dark:text-sky-200 text-xs font-semibold transition"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     <span>Almappák kibontása</span>
@@ -1485,7 +2003,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setDeepScannedFiles(null)}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition"
+                    className="app-subcard px-3 py-1.5 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-100 text-xs font-medium transition"
                   >
                     Mappa nézet
                   </button>
@@ -1497,10 +2015,11 @@ export function App() {
                     handleOpenSharedFolder(activeSharedFolder.folderId, {
                       knownName: activeSharedFolder.folderName,
                       breadcrumbIndex: folderBreadcrumbs.length - 1,
+                      forceRefresh: true,
                     })
                   }
-                  className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
-                  title="Mappa frissítése"
+                  className="app-subcard p-1.5 rounded-xl hover:bg-slate-200/80 dark:hover:bg-[#282f40] text-slate-700 dark:text-slate-100 transition"
+                  title="Mappa frissítése (gyorsítótár megkerülésével)"
                 >
                   <RefreshCw className="w-4 h-4" />
                 </button>
@@ -1508,11 +2027,12 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    handleCancelCardDownload();
                     setActiveSharedFolder(null);
                     setFolderBreadcrumbs([]);
                     setDeepScannedFiles(null);
                   }}
-                  className="p-1.5 rounded-xl bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 transition"
+                  className="app-subcard p-1.5 rounded-xl hover:bg-rose-100 text-slate-500 hover:text-rose-600 dark:hover:bg-rose-950 dark:text-slate-200 dark:hover:text-rose-300 transition"
                   title="Mappa nézet bezárása"
                 >
                   <X className="w-4 h-4" />
@@ -1522,7 +2042,7 @@ export function App() {
 
             {!deepScannedFiles && filteredSubfolders.length > 0 && (
               <div className="space-y-2.5">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-300">
                   Almappák ({filteredSubfolders.length})
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
@@ -1536,17 +2056,17 @@ export function App() {
                           knownName: sub.name,
                         })
                       }
-                      className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-950/70 hover:bg-slate-800 border border-slate-800 hover:border-sky-500/50 text-left transition group"
+                      className="app-subcard flex items-center justify-between p-3.5 rounded-2xl hover:bg-sky-50/70 hover:!border-sky-400/70 dark:hover:bg-[#282f40] dark:hover:!border-sky-400/65 text-left transition group"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div className="p-2.5 rounded-xl bg-sky-500/15 text-sky-400 shrink-0">
+                        <div className="p-2.5 rounded-xl bg-sky-500/12 text-sky-600 dark:bg-sky-500/20 dark:text-sky-300 shrink-0">
                           <Folder className="w-4 h-4" />
                         </div>
-                        <span className="text-sm font-medium text-slate-200 group-hover:text-white truncate">
+                        <span className="text-sm font-semibold text-slate-800 group-hover:text-sky-950 dark:text-white dark:group-hover:text-sky-200 truncate">
                           {sub.name}
                         </span>
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-sky-400 shrink-0" />
+                      <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-sky-600 dark:text-slate-300 dark:group-hover:text-sky-300 shrink-0" />
                     </button>
                   ))}
                 </div>
@@ -1569,10 +2089,10 @@ export function App() {
                       key={folderPath}
                       itemCount={groupFiles.length}
                       title={
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
-                          <Folder className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-indigo-700 dark:text-sky-300 flex items-center gap-1.5">
+                          <Folder className="w-3.5 h-3.5 text-indigo-600 dark:text-sky-400 shrink-0" />
                           <span className="truncate">{folderPath}</span>
-                          <span className="text-slate-400 font-normal">
+                          <span className="text-slate-500 dark:text-zinc-400 font-normal">
                             ({groupFiles.length})
                           </span>
                         </h4>
@@ -1583,6 +2103,10 @@ export function App() {
                           ? `${(Number(file.size) / (1024 * 1024)).toFixed(1)} MB`
                           : 'Google Drive';
                         const itemId = `drive-${file.id}`;
+                        const cardKey = `deep-${file.id}`;
+                        const isThisDownloading = cardDownload?.cardKey === cardKey;
+                        const isOtherDownloading =
+                          Boolean(cardDownload) && !isThisDownloading;
                         const savedItem = library.find((x) => x.id === itemId);
                         const groupDoc = getEffectiveDriveFolderDoc(
                           file.folderId,
@@ -1601,6 +2125,11 @@ export function App() {
                             savedLibraryItem={savedItem}
                             externalMasterMeta={extMaster}
                             localOverrideMeta={comicMetaOverrides[itemId]}
+                            isDownloading={isThisDownloading}
+                            downloadStatus={isThisDownloading ? cardDownload?.status : undefined}
+                            downloadPercent={isThisDownloading ? cardDownload?.percent : undefined}
+                            isLocked={isOtherDownloading}
+                            onCancelDownload={handleCancelCardDownload}
                             onEditMetadata={(xmlMeta) =>
                               openEditorForComic({
                                 cacheKey: itemId,
@@ -1613,10 +2142,15 @@ export function App() {
                               })
                             }
                             onClick={() =>
-                              handleOpenSharedFile(file.id, file.name, {
-                                folderId: file.folderId,
-                                externalMasterMeta: extMaster,
-                              })
+                              handleOpenSharedFile(
+                                file.id,
+                                file.name,
+                                {
+                                  folderId: file.folderId,
+                                  externalMasterMeta: extMaster,
+                                },
+                                cardKey
+                              )
                             }
                           />
                         );
@@ -1628,7 +2162,7 @@ export function App() {
                 <HorizontalComicShelf
                   itemCount={filteredSharedFiles.length}
                   title={
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-300">
                       Képregények ebben a mappában ({filteredSharedFiles.length})
                     </h4>
                   }
@@ -1638,6 +2172,9 @@ export function App() {
                       ? `${(Number(file.size) / (1024 * 1024)).toFixed(1)} MB`
                       : 'Google Drive';
                     const itemId = `drive-${file.id}`;
+                    const cardKey = `shared-${file.id}`;
+                    const isThisDownloading = cardDownload?.cardKey === cardKey;
+                    const isOtherDownloading = Boolean(cardDownload) && !isThisDownloading;
                     const savedItem = library.find((x) => x.id === itemId);
                     const extMaster = lookupFromFolderMetadata(
                       effectiveActiveFolderDoc,
@@ -1656,6 +2193,11 @@ export function App() {
                         savedLibraryItem={savedItem}
                         externalMasterMeta={extMaster}
                         localOverrideMeta={comicMetaOverrides[itemId]}
+                        isDownloading={isThisDownloading}
+                        downloadStatus={isThisDownloading ? cardDownload?.status : undefined}
+                        downloadPercent={isThisDownloading ? cardDownload?.percent : undefined}
+                        isLocked={isOtherDownloading}
+                        onCancelDownload={handleCancelCardDownload}
                         onEditMetadata={(xmlMeta) =>
                           openEditorForComic({
                             cacheKey: itemId,
@@ -1668,10 +2210,15 @@ export function App() {
                           })
                         }
                         onClick={() =>
-                          handleOpenSharedFile(file.id, file.name, {
-                            folderId: activeSharedFolder.folderId,
-                            externalMasterMeta: extMaster,
-                          })
+                          handleOpenSharedFile(
+                            file.id,
+                            file.name,
+                            {
+                              folderId: activeSharedFolder.folderId,
+                              externalMasterMeta: extMaster,
+                            },
+                            cardKey
+                          )
                         }
                       />
                     );
@@ -1680,7 +2227,7 @@ export function App() {
               )
             ) : (
               filteredSubfolders.length === 0 && (
-                <div className="text-center py-8 text-xs text-slate-400">
+                <div className="text-center py-8 text-xs text-slate-500 dark:text-zinc-400">
                   Nem található <code>.cbr</code> vagy <code>.cbz</code> képregény ebben a
                   mappában.
                 </div>
@@ -1689,18 +2236,19 @@ export function App() {
           </section>
         )}
 
-        {/* Attached Local Folder Section */}
+        {/* Attached Local Folder Window */}
         {folderEntries.length > 0 && (
-          <section className="space-y-5">
-            <div className="flex items-center justify-between">
+          <section className="app-window p-6 space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/10 pb-4">
               <div className="flex items-center gap-2.5 flex-wrap">
-                <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                  <FolderOpen className="w-5 h-5 text-amber-400" />
-                  Helyi Mappa: <span className="text-amber-300">{attachedFolderName}</span> (
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <FolderOpen className="w-5 h-5 text-amber-500 dark:text-amber-400" />
+                  Helyi Mappa:{' '}
+                  <span className="text-amber-700 dark:text-amber-300">{attachedFolderName}</span> (
                   {folderEntries.length} képregény)
                 </h2>
                 {localFolderMetadata && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                     <FileJson className="w-3 h-3" />
                     metadata.json aktív
                   </span>
@@ -1708,12 +2256,13 @@ export function App() {
               </div>
               <button
                 onClick={() => {
+                  handleCancelCardDownload();
                   setFolderEntries([]);
                   setAttachedFolderName(null);
                   setLocalDirHandle(null);
                   setLocalFolderMetadata(undefined);
                 }}
-                className="text-xs text-slate-400 hover:text-white underline"
+                className="text-xs text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-white underline font-medium"
               >
                 Mappa bezárása
               </button>
@@ -1735,10 +2284,10 @@ export function App() {
                 key={dirLabel}
                 itemCount={groupEntries.length}
                 title={
-                  <h4 className="text-xs font-semibold uppercase tracking-wider text-amber-300/90 flex items-center gap-1.5">
-                    <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300/90 flex items-center gap-1.5">
+                    <Folder className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
                     <span className="truncate">{dirLabel}</span>
-                    <span className="text-slate-400 font-normal">
+                    <span className="text-slate-500 dark:text-zinc-400 font-normal">
                       ({groupEntries.length})
                     </span>
                   </h4>
@@ -1746,6 +2295,9 @@ export function App() {
               >
                 {groupEntries.map((entry) => {
                   const sizeMb = `${(entry.size / (1024 * 1024)).toFixed(1)} MB`;
+                  const cardKey = `local-${entry.id}`;
+                  const isThisDownloading = cardDownload?.cardKey === cardKey;
+                  const isOtherDownloading = Boolean(cardDownload) && !isThisDownloading;
                   const savedItem = library.find((x) => x.id === entry.id);
                   const extMaster = lookupFromFolderMetadata(localFolderMetadata, entry.name);
                   return (
@@ -1759,6 +2311,11 @@ export function App() {
                       savedLibraryItem={savedItem}
                       externalMasterMeta={extMaster}
                       localOverrideMeta={comicMetaOverrides[entry.id]}
+                      isDownloading={isThisDownloading}
+                      downloadStatus={isThisDownloading ? cardDownload?.status : undefined}
+                      downloadPercent={isThisDownloading ? cardDownload?.percent : undefined}
+                      isLocked={isOtherDownloading}
+                      onCancelDownload={handleCancelCardDownload}
                       onEditMetadata={(xmlMeta) =>
                         openEditorForComic({
                           cacheKey: entry.id,
@@ -1778,21 +2335,21 @@ export function App() {
           </section>
         )}
 
-        {/* Google Drive OAuth Scanned Comics Section */}
+        {/* Google Drive OAuth Scanned Comics Window */}
         {driveFiles.length > 0 && (
-          <section className="space-y-4">
+          <section className="app-window p-6 space-y-4">
             <HorizontalComicShelf
               itemCount={driveFiles.length}
               title={
-                <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                  <Cloud className="w-5 h-5 text-sky-400" />
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Cloud className="w-5 h-5 text-sky-600 dark:text-sky-400" />
                   Saját Google Drive Fiók Képregényeid ({driveFiles.length})
                 </h2>
               }
               headerRight={
                 <button
                   onClick={handleGoogleSignInAndScan}
-                  className="text-xs text-sky-400 hover:underline flex items-center gap-1"
+                  className="text-xs text-indigo-600 dark:text-sky-400 hover:underline flex items-center gap-1 font-medium"
                 >
                   <FolderSearch className="w-3.5 h-3.5" /> Újraellenőrzés
                 </button>
@@ -1803,6 +2360,9 @@ export function App() {
                   ? `${(Number(file.size) / (1024 * 1024)).toFixed(1)} MB`
                   : 'Drive fájl';
                 const itemId = `drive-${file.id}`;
+                const cardKey = `oauth-${file.id}`;
+                const isThisDownloading = cardDownload?.cardKey === cardKey;
+                const isOtherDownloading = Boolean(cardDownload) && !isThisDownloading;
                 const savedItem = library.find((x) => x.id === itemId);
                 return (
                   <ComicCoverCard
@@ -1814,6 +2374,11 @@ export function App() {
                     driveFileId={file.id}
                     savedLibraryItem={savedItem}
                     localOverrideMeta={comicMetaOverrides[itemId]}
+                    isDownloading={isThisDownloading}
+                    downloadStatus={isThisDownloading ? cardDownload?.status : undefined}
+                    downloadPercent={isThisDownloading ? cardDownload?.percent : undefined}
+                    isLocked={isOtherDownloading}
+                    onCancelDownload={handleCancelCardDownload}
                     onEditMetadata={(xmlMeta) =>
                       openEditorForComic({
                         cacheKey: itemId,
@@ -1822,7 +2387,7 @@ export function App() {
                         embeddedXmlMeta: xmlMeta,
                       })
                     }
-                    onClick={() => handleOpenDriveFileId(file.id, file.name)}
+                    onClick={() => handleOpenDriveFileId(file.id, file.name, cardKey)}
                   />
                 );
               })}
@@ -1830,32 +2395,34 @@ export function App() {
           </section>
         )}
 
-        {/* Saved Library Shelf with Auto-Extracted Covers, Metadata & Reading Progress */}
-        <section className="space-y-4">
-          <div className="flex items-center justify-between">
+        {/* Saved Library Window with Auto-Extracted Covers, Metadata & Reading Progress */}
+        <section className="app-window p-6 space-y-5">
+          <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/10 pb-4">
             <div>
-              <h2 className="text-lg font-bold text-white">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
                 Saját Könyvtár &amp; Olvasási Előzmények
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
                 Automatikusan mentett borítóképek, metaadatok és olvasási pozíció
               </p>
             </div>
           </div>
 
           {library.length === 0 ? (
-            <div className="rounded-3xl border border-slate-800/80 bg-slate-900/30 p-10 text-center space-y-3">
-              <FileArchive className="w-10 h-10 text-slate-600 mx-auto" />
+            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-white/15 bg-slate-50/80 dark:bg-[#11141c] p-10 text-center space-y-3">
+              <FileArchive className="w-10 h-10 text-slate-400 dark:text-zinc-600 mx-auto" />
               <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-300">A könyvtárad még üres</h3>
-                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                <h3 className="text-sm font-semibold text-slate-700 dark:text-zinc-200">
+                  A könyvtárad még üres
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 max-w-md mx-auto">
                   Illessz be egy megosztott Google Drive mappa linket, nyiss meg egy helyi fájlt,
                   vagy próbáld ki az interaktív Demó képregényt!
                 </p>
               </div>
               <button
                 onClick={handleOpenDemoComic}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-600/20 text-xs font-semibold transition"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 Demó Képregény Megnyitása Most
@@ -1868,28 +2435,47 @@ export function App() {
                   item.totalPages > 0
                     ? Math.round(((item.currentPage + 1) / item.totalPages) * 100)
                     : 0;
+                const shelfCardKey = `shelf-${item.id}`;
+                const isThisDownloading = cardDownload?.cardKey === shelfCardKey;
+                const isOtherDownloading = Boolean(cardDownload) && !isThisDownloading;
 
                 return (
                   <div
                     key={item.id}
-                    onClick={() => handleReopenFromShelf(item)}
-                    className="group cursor-pointer rounded-2xl bg-slate-900/70 border border-slate-800/90 hover:border-indigo-500/60 overflow-hidden flex flex-col shadow-lg hover:shadow-indigo-500/10 transition-all hover:-translate-y-1"
+                    onClick={() => {
+                      if (isThisDownloading || isOtherDownloading) return;
+                      handleReopenFromShelf(item);
+                    }}
+                    title={
+                      isOtherDownloading
+                        ? 'Másik képregény letöltése folyamatban — várd meg vagy szakítsd meg a jelenlegi letöltést.'
+                        : item.title
+                    }
+                    className={`rounded-2xl overflow-hidden flex flex-col transition-all ${
+                      isThisDownloading
+                        ? 'app-subcard !border-sky-500 dark:!border-sky-400 ring-2 ring-sky-500/35 shadow-lg cursor-default'
+                        : isOtherDownloading
+                        ? 'app-subcard opacity-45 saturate-50 cursor-not-allowed'
+                        : 'group cursor-pointer app-subcard hover:!border-sky-500/70 dark:hover:!border-sky-400/70 hover:shadow-xl hover:shadow-sky-500/10 hover:-translate-y-1'
+                    }`}
                   >
-                    <div className="relative aspect-[2/3] bg-slate-950 overflow-hidden">
+                    <div className="relative aspect-[2/3] bg-slate-200/70 dark:bg-[#0f1219] overflow-hidden border-b border-slate-200/80 dark:border-[#2f374a]">
                       {item.coverDataUrl ? (
                         <img
                           src={item.coverDataUrl}
                           alt={item.title}
-                          className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                          className={`w-full h-full object-cover transition duration-300 ${
+                            !isThisDownloading && !isOtherDownloading ? 'group-hover:scale-105' : ''
+                          }`}
                         />
                       ) : (
-                        <div className="w-full h-full flex items-center justify-center text-slate-700">
+                        <div className="w-full h-full flex items-center justify-center text-slate-400 dark:text-zinc-600">
                           <BookOpen className="w-12 h-12" />
                         </div>
                       )}
 
                       <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-black/80 text-white backdrop-blur-sm border border-white/10">
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-black/80 text-white backdrop-blur-sm border border-white/15">
                           {item.format}
                         </span>
                         {item.source === 'drive' && (
@@ -1899,64 +2485,76 @@ export function App() {
                         )}
                       </div>
 
-                      <div className="absolute top-2.5 right-2.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openEditorForComic({
-                              cacheKey: item.id,
-                              filename:
-                                item.filename || `${item.title}.${item.format.toLowerCase()}`,
-                              source: item.source,
-                              driveFolderId: item.parentFolderId,
-                              embeddedXmlMeta: getMemoryCachedEmbeddedMeta(item.id),
-                            });
-                          }}
-                          className="p-1.5 rounded-lg bg-black/75 hover:bg-sky-600 text-slate-200 hover:text-white transition"
-                          title="Metaadatok szerkesztése"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => handleDeleteFromLibrary(e, item.id)}
-                          className="p-1.5 rounded-lg bg-black/75 hover:bg-rose-600 text-slate-300 hover:text-white transition"
-                          title="Eltávolítás a könyvtárból"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {!isThisDownloading && !isOtherDownloading && (
+                        <div className="absolute top-2.5 right-2.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEditorForComic({
+                                cacheKey: item.id,
+                                filename:
+                                  item.filename || `${item.title}.${item.format.toLowerCase()}`,
+                                source: item.source,
+                                driveFolderId: item.parentFolderId,
+                                embeddedXmlMeta: getMemoryCachedEmbeddedMeta(item.id),
+                              });
+                            }}
+                            className="p-1.5 rounded-lg bg-black/75 hover:bg-indigo-600 text-slate-200 hover:text-white transition"
+                            title="Metaadatok szerkesztése"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => handleDeleteFromLibrary(e, item.id)}
+                            className="p-1.5 rounded-lg bg-black/75 hover:bg-rose-600 text-slate-300 hover:text-white transition"
+                            title="Eltávolítás a könyvtárból"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
 
-                      <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/60 to-transparent p-3 pt-8">
-                        <div className="flex items-center justify-between text-[11px] text-slate-200 mb-1">
-                          <span>
-                            {item.currentPage + 1} / {item.totalPages} oldal
-                          </span>
-                          <span className="font-semibold text-indigo-300">{progressPercent}%</span>
+                      {isThisDownloading ? (
+                        <CoverDownloadOverlay
+                          status={cardDownload?.status}
+                          percent={cardDownload?.percent}
+                          onCancel={handleCancelCardDownload}
+                        />
+                      ) : (
+                        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/60 to-transparent p-3 pt-8">
+                          <div className="flex items-center justify-between text-[11px] text-slate-200 mb-1">
+                            <span>
+                              {item.currentPage + 1} / {item.totalPages} oldal
+                            </span>
+                            <span className="font-semibold text-indigo-300">
+                              {progressPercent}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-indigo-500 rounded-full"
+                              style={{ width: `${progressPercent}%` }}
+                            />
+                          </div>
                         </div>
-                        <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-indigo-500 rounded-full"
-                            style={{ width: `${progressPercent}%` }}
-                          />
-                        </div>
-                      </div>
+                      )}
                     </div>
 
                     <div className="p-3.5 flex-1 flex flex-col justify-between">
                       <div>
-                        <h3 className="text-sm font-semibold text-slate-100 line-clamp-2 group-hover:text-indigo-300 transition">
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-white line-clamp-2 group-hover:text-sky-600 dark:group-hover:text-sky-300 transition">
                           {item.title}
                         </h3>
                         {item.metadata?.writer && (
-                          <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-300 truncate mt-0.5">
                             {item.metadata.writer}
                             {item.metadata.year ? ` (${item.metadata.year})` : ''}
                           </p>
                         )}
                       </div>
-                      <p className="text-[11px] text-slate-500 mt-1.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-300/90 mt-1.5">
                         Folytatás a(z) {item.currentPage + 1}. oldalról
                       </p>
                     </div>
@@ -1976,6 +2574,20 @@ export function App() {
         onSaveLocalAndDisk={handleSaveLocalAndDisk}
         onSaveToGoogleDrive={handleSaveToGoogleDrive}
         onDownloadMetadataJson={handleDownloadMetadataJson}
+      />
+
+      {/* Authenticated Google Drive Folder Browser Modal (No API Key needed!) */}
+      <DriveFolderPickerModal
+        isOpen={isDriveFolderPickerOpen}
+        config={driveConfig}
+        onClose={() => setIsDriveFolderPickerOpen(false)}
+        onSelectFolder={(folder) =>
+          handleOpenSharedFolder(folder.id, {
+            isRoot: true,
+            knownName: folder.name,
+            originalUrl: `https://drive.google.com/drive/folders/${folder.id}`,
+          })
+        }
       />
 
       {/* Developer Setup Modal */}
